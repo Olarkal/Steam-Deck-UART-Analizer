@@ -34,7 +34,7 @@ except ImportError:  # програма відкриває файли логів
     serial = None
 
 APP_NAME = "Repair-Fix UART analyzer"
-APP_VER = "1.7.0"
+APP_VER = "1.7.5"
 APP_SITE = "https://repair-fix.in.ua"
 FW_URL = "https://github.com/Olarkal/Steam-Deck-UART-Analizer/tree/main/firmware"
 APP_COPY = "© 2026 Repair-Fix · repair-fix.in.ua"
@@ -156,6 +156,50 @@ STAGES = [
 ]
 STAGE_KEYS = [s[0] for s in STAGES]
 OLED_STAGES = STAGES
+
+
+def hint_dir():
+    """Папка hints/ з фото точок замера. Шукає поряд з програмою (exe/скрипт),
+    у бандлі PyInstaller та в поточній папці. Повертає перший існуючий шлях або None."""
+    cands = []
+    if getattr(sys, "frozen", False):
+        cands.append(os.path.join(os.path.dirname(sys.executable), "hints"))
+        mp = getattr(sys, "_MEIPASS", None)
+        if mp:
+            cands.append(os.path.join(mp, "hints"))
+    else:
+        cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hints"))
+    cands.append(os.path.join(os.getcwd(), "hints"))
+    for d in cands:
+        if os.path.isdir(d):
+            return d
+    return None
+
+
+# Підказки «точка замера»: ключ етапу → список (файл у папці hints/, підпис-сигнал).
+# Фото НЕ вшиті в код — кладуться у папку hints/ поряд з програмою (публічна/приватна збірка на розсуд).
+# Підпис — кортеж (ru, uk, en); порожнє → без перекладу.
+HINTS = {
+    "rsmrst": [
+        ("rsmrst_1.png", ("RSMRST_L# и +1.8V_S5_ROM_APU — у SPI-флешки",
+                          "RSMRST_L# і +1.8V_S5_ROM_APU — біля SPI-флешки",
+                          "RSMRST_L# and +1.8V_S5_ROM_APU — at the SPI flash")),
+        ("rsmrst_2.png", ("APU_SYS_PWRGD — у APU", "APU_SYS_PWRGD — біля APU", "APU_SYS_PWRGD — at the APU")),
+        ("rsmrst_3.png", ("APU_PWRGD — обратная сторона, у MP8892",
+                          "APU_PWRGD — зворотний бік, біля MP8892",
+                          "APU_PWRGD — back side, at MP8892")),
+    ],
+    "vwrst": [          # «APU не стартует / нет PLTRST» + «APU не отвечает» (heartbeat/eSPI)
+        ("pltrst_1.png", ("VCORE — CPU-ядро APU", "VCORE — CPU-ядро APU", "VCORE — APU CPU core")),
+        ("pltrst_2.png", ("+SOC_CORE_SW — SoC-ядро", "+SOC_CORE_SW — SoC-ядро", "+SOC_CORE_SW — SoC core")),
+        ("pltrst_3.png", ("APU_VDDCR_CPU_FB_H / APU_VDDCR_SOC_FB_H — тест-точки обратной связи",
+                          "APU_VDDCR_CPU_FB_H / APU_VDDCR_SOC_FB_H — тест-точки зворотного зв'язку",
+                          "APU_VDDCR_CPU_FB_H / APU_VDDCR_SOC_FB_H — feedback test points")),
+        ("espi_1.png",   ("ESPI_RESET#_R / ESPI_ALERT#_R — линии eSPI к APU (если heartbeat не читается)",
+                          "ESPI_RESET#_R / ESPI_ALERT#_R — лінії eSPI до APU (якщо heartbeat не читається)",
+                          "ESPI_RESET#_R / ESPI_ALERT#_R — eSPI lines to the APU (if heartbeat can't be read)")),
+    ],
+}
 
 # еталонні інтервали (с) для перевірки таймінгів
 REF_S0_TO_VW = 18.37      # S0 → VW PLTRST (PSP/ABL)
@@ -1107,10 +1151,12 @@ class LcdDecoder:
 def sig_levels(gpio):
     return {n:(gpio[idx]>>bit)&1 for n,idx,bit,al in LCD_SIGNALS}
 
-# Порядок і підписи для таблиці рівнів. SLP_S4#/GPI0 і R_SYSPWROK/GPJ6 розшифровано
-# автором прошивки як наявність АКБ і шлейфа екрана (підпис ставиться в signal_rows).
+# Порядок і підписи для таблиці рівнів. Звірено з boardview Дека (IT5570):
+#   «SLP_S4#» = GPI0/ADC0 (пін G10) = BAT_ID → наявність АКБ;
+#   «VR_ON»   = VR_READY (пін E5);  «R_SYSPWROK» = GPJ6 (пін F2) → шлейф екрана.
+# Підпис батареї/екрана ставиться в signal_rows.
 LCD_SIG_DISPLAY = [
-    ("ACIN#", "ACIN#"), ("VR_ON", "VR_ON"), ("NBSWON#", "NBSWON#"), ("SUS_ON", "SUS_ON"),
+    ("ACIN#", "ACIN#"), ("VR_ON", "VR_READY"), ("NBSWON#", "NBSWON#"), ("SUS_ON", "SUS_ON"),
     ("S5_ON", "S5_ON"), ("SLP_S4#", "SLP_S4#"), ("SLP_S3#", "SLP_S3#"), ("RUN_ON", "RUN_ON"),
     ("VDDQ_PWRGD", "VDDQ_PWRGD"), ("ALL_SYS_PWRGD", "ALL_SYS_PWRGD"), ("R_PCH_PWROK", "PCH_PWROK"),
     ("R_RSMRST#_EC", "RSMRST#"), ("PLTRST#", "PLTRST#"), ("R_SYSPWROK", "SYSPWROK"), ("EC_RTC_RST", "RTC_RST"),
@@ -1244,8 +1290,8 @@ class LcdAnalyzer:
             exp,cat=LCD_EXPECT[key]
             cur=self.levels.get(key) if have else None
             reached=self.sig_reached.get(key,False)
-            if cat=="batt":                       # SLP_S4#/GPI0: 0=АКБ є, 1=нема
-                label=self.tr("АКБ","АКБ","Battery"); st=INFO
+            if cat=="batt":                       # біт «SLP_S4#» = GPI0/ADC0 (пін G10) = BAT_ID: 0=АКБ є, 1=нема
+                label=self.tr("АКБ (BAT_ID)","АКБ (BAT_ID)","Battery (BAT_ID)"); st=INFO
                 note="" if cur is None else (self.tr("подключена","підключена","connected") if cur==0
                                              else self.tr("не подключена","не підключена","absent"))
             elif cat=="disp":                     # R_SYSPWROK/GPJ6: 0=екран є, 1=нема
@@ -1434,6 +1480,7 @@ class App:
         self.tree_sb = ttk.Scrollbar(self.tree_wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=self.tree_sb.set)
         self.tree.pack(side="left", fill="both", expand=True); self.tree_sb.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", self.on_stage_hint)
 
         # таблиця рівнів сигналів: очікується / факт / що перевірити (лише LCD) + прокрутка
         self.sig_head = tk.Label(right, anchor="w", font=("Segoe UI", 10, "bold"), fg="#111")
@@ -1735,6 +1782,53 @@ class App:
         cv.bind("<Leave>", lambda e: cv.unbind_all("<MouseWheel>"))
         return inner
 
+    def on_stage_hint(self, event):
+        iid = self.tree.identify_row(event.y)
+        if iid and iid in HINTS:
+            self.show_hint(iid)
+
+    def show_hint(self, key):
+        items = HINTS.get(key) or []
+        win = tk.Toplevel(self.root)
+        win.title(self.tr("Точки замера", "Точки замеру", "Probe points") + " — " + key)
+        win.geometry("880x660")
+        hd = hint_dir()
+        files = [(os.path.join(hd, fn) if hd else fn, cap) for fn, cap in items]
+        existing = [(p, cap) for p, cap in files if os.path.isfile(p)]
+        if not existing:
+            names = "\n  ".join(fn for fn, _ in items)
+            tk.Label(win, justify="left", padx=14, pady=14, font=("Segoe UI", 10),
+                     text=self.tr(
+                         "Нет фото точек замера для этого этапа.\nПоложите файлы в папку hints/ рядом с программой:\n  ",
+                         "Немає фото точок замера для цього етапу.\nПокладіть файли в папку hints/ поряд з програмою:\n  ",
+                         "No probe-point photos for this stage.\nPut the files in a hints/ folder next to the program:\n  ") + names
+                     ).pack(fill="both", expand=True)
+            return
+        cv = tk.Canvas(win, highlightthickness=0)
+        sb = ttk.Scrollbar(win, orient="vertical", command=cv.yview)
+        inner = ttk.Frame(cv)
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.create_window((0, 0), window=inner, anchor="nw")
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True); sb.pack(side="right", fill="y")
+        cv.bind("<Enter>", lambda e: cv.bind_all("<MouseWheel>",
+                lambda ev: cv.yview_scroll(int(-ev.delta / 120), "units")))
+        cv.bind("<Leave>", lambda e: cv.unbind_all("<MouseWheel>"))
+        self._hint_imgs = []
+        for p, cap in existing:
+            cap = self.tr(*cap) if isinstance(cap, (tuple, list)) else cap
+            tk.Label(inner, text="● " + cap, anchor="w", font=("Segoe UI", 10, "bold"),
+                     padx=10).pack(fill="x", pady=(10, 2))
+            try:
+                img = tk.PhotoImage(file=p)
+            except Exception as e:
+                tk.Label(inner, text=f"({os.path.basename(p)}: {e})", fg="#a00", padx=10).pack(fill="x")
+                continue
+            while img.width() > 840:          # зменшити дуже великі фото
+                img = img.subsample(2)
+            self._hint_imgs.append(img)
+            tk.Label(inner, image=img, padx=10).pack(anchor="w", pady=(0, 8))
+
     def show_wiring(self):
         try:
             import wiring_images as wi
@@ -2000,7 +2094,8 @@ class App:
                 dev_val = dev
             st, n = self._wrap_cell(st, 52, max_lines=2)   # не більше 2 рядків на клітинку
             maxlines = max(maxlines, n)
-            self.tree.insert("", "end", text=name, values=(
+            disp = name + ("   📷" if key in HINTS else "")
+            self.tree.insert("", "end", iid=key, text=disp, values=(
                 st,
                 f"{meas:.3f}" if (meas is not None and lvl) else "",
                 f"{ref_val:.2f}" if ref_val is not None else "",
