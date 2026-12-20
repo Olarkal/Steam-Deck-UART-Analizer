@@ -34,7 +34,7 @@ except ImportError:  # програма відкриває файли логів
     serial = None
 
 APP_NAME = "Repair-Fix UART analyzer"
-APP_VER = "1.7.5"
+APP_VER = "1.7.6"
 APP_SITE = "https://repair-fix.in.ua"
 FW_URL = "https://github.com/Olarkal/Steam-Deck-UART-Analizer/tree/main/firmware"
 APP_COPY = "© 2026 Repair-Fix · repair-fix.in.ua"
@@ -156,24 +156,6 @@ STAGES = [
 ]
 STAGE_KEYS = [s[0] for s in STAGES]
 OLED_STAGES = STAGES
-
-
-def hint_dir():
-    """Папка hints/ з фото точок замера. Шукає поряд з програмою (exe/скрипт),
-    у бандлі PyInstaller та в поточній папці. Повертає перший існуючий шлях або None."""
-    cands = []
-    if getattr(sys, "frozen", False):
-        cands.append(os.path.join(os.path.dirname(sys.executable), "hints"))
-        mp = getattr(sys, "_MEIPASS", None)
-        if mp:
-            cands.append(os.path.join(mp, "hints"))
-    else:
-        cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hints"))
-    cands.append(os.path.join(os.getcwd(), "hints"))
-    for d in cands:
-        if os.path.isdir(d):
-            return d
-    return None
 
 
 # Підказки «точка замера»: ключ етапу → список (файл у папці hints/, підпис-сигнал).
@@ -983,7 +965,7 @@ class Analyzer:
 
 LCD_SIGNALS=[("ACIN#",1,0,True),("VDDQ_PWRGD",4,1,False),("NBSWON#",1,3,True),("SUS_ON",2,4,False),
 ("SLP_S3#",6,6,True),("RUN_ON",7,0,False),("S5_ON",6,2,False),("R_SYSPWROK",9,6,False),
-("VR_ON",8,3,False),("EC_RTC_RST",8,5,False),("ALL_SYS_PWRGD",8,4,False),("SLP_S4#",8,0,True),
+("VR_ON",8,3,False),("EC_RTC_RST",8,5,False),("ALL_SYS_PWRGD",8,4,False),("BAT_ID",8,0,True),
 ("R_RSMRST#_EC",2,3,True),("PLTRST#",3,4,True),("R_PCH_PWROK",3,5,False)]
 LCD_EVENTS={1:"BOOT",2:"STATE_BEGIN",3:"STEP_ADVANCE",5:"STATE_COMMIT",6:"POST",7:"GPIO_CHANGE",8:"DROP"}
 # очікувана довжина кадру за типом події (0x17=знімок, 0x08=POST/DROP) — для валідації
@@ -1033,7 +1015,7 @@ LCD_EXPECT = {
  "VR_ON":        (None, "board"),
  "EC_RTC_RST":   (None, "board"),
  "ALL_SYS_PWRGD":(1, "chk"),
- "SLP_S4#":      (None, "batt"),
+ "BAT_ID":       (None, "batt"),
  "R_RSMRST#_EC": (1, "chk"),
  "PLTRST#":      (1, "chk"),
  "R_PCH_PWROK":  (1, "chk"),
@@ -1080,9 +1062,9 @@ LCD_SIG_CHECK = {
  "ALL_SYS_PWRGD":("Один из PG системы не ОК: пройти всю цепочку power-good по рейлам",
                   "Один із PG системи не ОК: пройти весь ланцюг power-good по рейлах",
                   "A system PG failed: walk the whole power-good rail chain"),
- "SLP_S4#":      ("Завис в S4: линия SLP_S4# (сверить бит в трассе)",
-                  "Завис у S4: лінія SLP_S4# (звірити біт у трасі)",
-                  "Stuck in S4: SLP_S4# line (verify trace bit)"),
+ "BAT_ID":       ("Нет связи с батареей: BAT_ID (G10 / ADC0), SMBus BAT_SMBC/BAT_SMBD, сам пакет",
+                  "Немає зв'язку з батареєю: BAT_ID (G10 / ADC0), SMBus BAT_SMBC/BAT_SMBD, сам пакет",
+                  "No battery link: BAT_ID (G10 / ADC0), SMBus BAT_SMBC/BAT_SMBD, the pack itself"),
  "R_RSMRST#_EC": ("Resume-reset удерживается: цепь RSMRST#, EC",
                   "Resume-reset утримується: ланцюг RSMRST#, EC",
                   "Resume reset held: RSMRST# path, EC"),
@@ -1157,7 +1139,7 @@ def sig_levels(gpio):
 # Підпис батареї/екрана ставиться в signal_rows.
 LCD_SIG_DISPLAY = [
     ("ACIN#", "ACIN#"), ("VR_ON", "VR_READY"), ("NBSWON#", "NBSWON#"), ("SUS_ON", "SUS_ON"),
-    ("S5_ON", "S5_ON"), ("SLP_S4#", "SLP_S4#"), ("SLP_S3#", "SLP_S3#"), ("RUN_ON", "RUN_ON"),
+    ("S5_ON", "S5_ON"), ("BAT_ID", "BAT_ID"), ("SLP_S3#", "SLP_S3#"), ("RUN_ON", "RUN_ON"),
     ("VDDQ_PWRGD", "VDDQ_PWRGD"), ("ALL_SYS_PWRGD", "ALL_SYS_PWRGD"), ("R_PCH_PWROK", "PCH_PWROK"),
     ("R_RSMRST#_EC", "RSMRST#"), ("PLTRST#", "PLTRST#"), ("R_SYSPWROK", "SYSPWROK"), ("EC_RTC_RST", "RTC_RST"),
 ]
@@ -1789,20 +1771,19 @@ class App:
 
     def show_hint(self, key):
         items = HINTS.get(key) or []
+        try:
+            import hint_images as hi          # вбудовані фото (як wiring_images)
+        except Exception:
+            hi = None
         win = tk.Toplevel(self.root)
         win.title(self.tr("Точки замера", "Точки замеру", "Probe points") + " — " + key)
         win.geometry("880x660")
-        hd = hint_dir()
-        files = [(os.path.join(hd, fn) if hd else fn, cap) for fn, cap in items]
-        existing = [(p, cap) for p, cap in files if os.path.isfile(p)]
-        if not existing:
-            names = "\n  ".join(fn for fn, _ in items)
+        imgs = getattr(hi, "HINT_IMAGES", {}) if hi is not None else {}
+        if not items or not imgs:
             tk.Label(win, justify="left", padx=14, pady=14, font=("Segoe UI", 10),
-                     text=self.tr(
-                         "Нет фото точек замера для этого этапа.\nПоложите файлы в папку hints/ рядом с программой:\n  ",
-                         "Немає фото точок замера для цього етапу.\nПокладіть файли в папку hints/ поряд з програмою:\n  ",
-                         "No probe-point photos for this stage.\nPut the files in a hints/ folder next to the program:\n  ") + names
-                     ).pack(fill="both", expand=True)
+                     text=self.tr("Нет фото для этого этапа.",
+                                  "Немає фото для цього етапу.",
+                                  "No photos for this stage.")).pack(fill="both", expand=True)
             return
         cv = tk.Canvas(win, highlightthickness=0)
         sb = ttk.Scrollbar(win, orient="vertical", command=cv.yview)
@@ -1815,15 +1796,14 @@ class App:
                 lambda ev: cv.yview_scroll(int(-ev.delta / 120), "units")))
         cv.bind("<Leave>", lambda e: cv.unbind_all("<MouseWheel>"))
         self._hint_imgs = []
-        for p, cap in existing:
+        for fn, cap in items:
+            data = imgs.get(fn)
+            if not data:
+                continue
             cap = self.tr(*cap) if isinstance(cap, (tuple, list)) else cap
             tk.Label(inner, text="● " + cap, anchor="w", font=("Segoe UI", 10, "bold"),
                      padx=10).pack(fill="x", pady=(10, 2))
-            try:
-                img = tk.PhotoImage(file=p)
-            except Exception as e:
-                tk.Label(inner, text=f"({os.path.basename(p)}: {e})", fg="#a00", padx=10).pack(fill="x")
-                continue
+            img = tk.PhotoImage(data="".join(data) if isinstance(data, (tuple, list)) else data)
             while img.width() > 840:          # зменшити дуже великі фото
                 img = img.subsample(2)
             self._hint_imgs.append(img)
