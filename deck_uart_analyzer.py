@@ -34,7 +34,7 @@ except ImportError:  # програма відкриває файли логів
     serial = None
 
 APP_NAME = "Repair-Fix UART analyzer"
-APP_VER = "1.7.7"
+APP_VER = "1.7.8"
 APP_SITE = "https://repair-fix.in.ua"
 FW_URL = "https://github.com/Olarkal/Steam-Deck-UART-Analizer/tree/main/firmware"
 APP_COPY = "© 2026 Repair-Fix · repair-fix.in.ua"
@@ -1721,6 +1721,55 @@ RESET_CAUSE = {
 }
 
 
+# ---- Фаза «ОС працює»: після 0x02A7 (ОС увімкнула ACPI) у порт 80 пишуть ОС / EC / SMM,
+# тому таблиці AGESA там дають хибні підписи. Поки ОС працює — підписуємо нейтрально (INFO).
+# Якщо після ОС знову почався запуск (ABL / SEC / PLTRST / рестарт EC) — це перезапуск: WARN.
+OS_BOOT_HI = {0xE0, 0xE1, 0xE2, 0xE3, 0xE6, 0xAB}  # ABL; плюс Insyde SEC 0201 / 0209
+
+
+def is_boot_post(lo, hi):
+    return hi in OS_BOOT_HI or (hi == 0x02 and lo in (0x01, 0x09))
+
+
+OS_POST_TX = ("код после загрузки ОС (не ошибка)",
+              "код після завантаження ОС (не помилка)",
+              "code after the OS booted (not an error)")
+OS_RESUME_TX = ("выход из сна (S3) — это не перезапуск",
+                "вихід зі сну (S3) — це не перезапуск",
+                "resume from sleep (S3) — not a restart")
+
+
+def os_reboot_tx(n):
+    return (f"консоль перезапустилась после загрузки ОС (#{n}). Если её не перезагружали и не выключали "
+            f"вручную — это сбой: смотрите, что было перед перезапуском",
+            f"консоль перезапустилася після завантаження ОС (#{n}). Якщо її не перезавантажували і не вимикали "
+            f"вручну — це збій: дивіться, що було перед перезапуском",
+            f"the console restarted after the OS booted (#{n}). If nobody rebooted or powered it off by hand, "
+            f"this is a fault: check what came right before the restart")
+
+
+class OsPhase:
+    """Стан «ОС працює». Один екземпляр на аналізатор; скидається разом із ним."""
+
+    def __init__(self):
+        self.up = False      # після 0x02A7
+        self.reboots = 0     # перезапусків після ОС (для висновку → WARN)
+
+    def new_boot(self, sleeping=False):
+        """Виклик на ознаці нового запуску. Повертає None | ('resume', tx) | ('reboot', tx)."""
+        if not self.up:
+            return None
+        self.up = False
+        if sleeping:
+            return "resume", OS_RESUME_TX
+        self.reboots += 1
+        return "reboot", os_reboot_tx(self.reboots)
+
+    def on_post(self, v):
+        if v == 0x02A7:
+            self.up = True
+
+
 class Analyzer:
     """Розбір рядків логу. feed() повертає (рівень, розшифровка) і оновлює етапи."""
 
@@ -1752,9 +1801,22 @@ class Analyzer:
         self.seq_seen = False      # секвенсор живлення вже запускався у цьому циклі
         self.reboots = 0           # скільки разів плата перезапустилася під час запуску
         self.events = []           # (рівень, текст) — для підказки
+        self.osp = OsPhase()       # фаза «ОС працює» (коди після 0x02A7)
 
     def tr(self, ru, uk, en=None):
         return L(self.lang, ru, uk, en)
+
+    def _os_newboot(self, out):
+        """Новий запуск: якщо ОС уже працювала — це перезапуск (WARN) або вихід зі сну (INFO)."""
+        r = self.osp.new_boot(sleeping=(self.state == "S3"))
+        if not r:
+            return
+        kind, tx = r
+        txt = self.tr(*tx)
+        if kind == "reboot":
+            out.append((WARN, txt)); self.events.append((WARN, txt))
+        else:
+            out.append((INFO, txt))
 
     def set(self, key, level, text="", t=None, force=False):
         cur = self.stages[key]
@@ -1835,6 +1897,7 @@ class Analyzer:
                 self.events.append(out[-1])
                 self.seq_seen = False
         if "UART initialized after reboot" in s:
+            self.osp.new_boot(sleeping=(self.state == "S3"))  # перезапуск EC після ОС уже ловить гілка нижче — лише гасимо прапор
             if self.stages["s0"][0] is not None:
                 out.append((ERR, self.tr("EC ПЕРЕЗАГРУЗИЛСЯ во время работы", "EC ПЕРЕЗАВАНТАЖИВСЯ під час роботи", "EC REBOOTED while running")))
                 self.events.append(out[-1])
@@ -1926,6 +1989,7 @@ class Analyzer:
         if m:
             st = m.group(2)
             if st == "G3->S5":
+                self._os_newboot(out)
                 self.phase, self.step = "G3->S5", None
                 self.set("g3s5", OK, self.tr("старт", "старт", "start"))
             elif st == "S5->S3":
@@ -1971,6 +2035,7 @@ class Analyzer:
             out.append((OK, self.tr("RSMRST отпущен — APU получил дежурку", "RSMRST відпущено — APU отримав чергове живлення", "RSMRST released — APU has standby power")))
 
         if "VW PLTRST_L deasserted" in s:
+            self._os_newboot(out)
             self.t_vw = self.t
             d = (self.t - self.t_s0) if (self.t is not None and self.t_s0 is not None) else None
             if d is not None and d > REF_S0_TO_VW * 1.4:
@@ -2008,36 +2073,46 @@ class Analyzer:
         m = self.P80.search(s)
         if m:
             lo, hi = int(m.group(1), 16), int(m.group(2), 16)
-            v, lvl, txt = self.decode_post(lo, hi)
-            self.last_post = (v, txt)
-            out.append((lvl, f"0x{v:04X} {txt}"))
-            if lvl == ERR:
-                self.events.append((ERR, f"0x{v:04X} {txt}"))
-            if hi == 0xE0 and v not in POST_ERR:
-                self.set("abl", OK)
-            if hi == 0x00 and lo in AGESA_TP and AGESA_TP[lo][0] == "mem":
-                self.set("abl", OK)
-            if v in POST_ERR and hi in (0xE0, 0xA1):
-                self.set("abl", ERR, txt)
-            if v in (0x0280, 0x0283):
-                self.set("bios2" if self.warm_done else "bios1", OK)
-            if v in (0x0252, 0x024D) and self.warm_done:
-                self.set("bios2", OK)
-            if v in (0x0217, 0x021D):
-                self.set("video", OK)
-            if v == 0x021C:
-                self.set("video", ERR, txt)
-            if v in (0x021A, 0x021B):
-                self.set("usb", OK, self.tr("найдены", "знайдено", "found"))
-            if v == 0x02F9:
-                self.set("boot", WARN, self.tr("SSD не виден", "SSD не видно", "SSD not detected"))
-            if v in (0x02FB, 0xA52C):
-                self.set("boot", OK, self.tr("загрузчик запущен", "завантажувач запущено", "bootloader started"))
-            if v == 0x02A7:
-                self.set("boot", OK, self.tr("загрузчик запущен", "завантажувач запущено", "bootloader started"))
-                self.set("os", OK, "ACPI enable")
-                if self.stages["usb"][0] is None:
-                    self.set("usb", WARN, self.tr("не видно (нет платы контроллера?)", "не видно (немає плати контролера?)", "not detected (controller board missing?)"))
+            if is_boot_post(lo, hi):
+                self._os_newboot(out)   # ознака нового запуску: якщо це після ОС — перезапуск
+            if self.osp.up:
+                # ОС працює: порт 80 пишуть ОС/EC/SMM — підписуємо нейтрально, без хибних ERR з таблиць
+                v = (hi << 8) | lo
+                txt = self.tr(*OS_POST_TX)
+                self.last_post = (v, txt)
+                out.append((INFO, f"0x{v:04X} {txt}"))
+            else:
+                v, lvl, txt = self.decode_post(lo, hi)
+                self.last_post = (v, txt)
+                out.append((lvl, f"0x{v:04X} {txt}"))
+                if lvl == ERR:
+                    self.events.append((ERR, f"0x{v:04X} {txt}"))
+                if hi == 0xE0 and v not in POST_ERR:
+                    self.set("abl", OK)
+                if hi == 0x00 and lo in AGESA_TP and AGESA_TP[lo][0] == "mem":
+                    self.set("abl", OK)
+                if v in POST_ERR and hi in (0xE0, 0xA1):
+                    self.set("abl", ERR, txt)
+                if v in (0x0280, 0x0283):
+                    self.set("bios2" if self.warm_done else "bios1", OK)
+                if v in (0x0252, 0x024D) and self.warm_done:
+                    self.set("bios2", OK)
+                if v in (0x0217, 0x021D):
+                    self.set("video", OK)
+                if v == 0x021C:
+                    self.set("video", ERR, txt)
+                if v in (0x021A, 0x021B):
+                    self.set("usb", OK, self.tr("найдены", "знайдено", "found"))
+                if v == 0x02F9:
+                    self.set("boot", WARN, self.tr("SSD не виден", "SSD не видно", "SSD not detected"))
+                if v in (0x02FB, 0xA52C):
+                    self.set("boot", OK, self.tr("загрузчик запущен", "завантажувач запущено", "bootloader started"))
+                if v == 0x02A7:
+                    self.set("boot", OK, self.tr("загрузчик запущен", "завантажувач запущено", "bootloader started"))
+                    self.set("os", OK, "ACPI enable")
+                    if self.stages["usb"][0] is None:
+                        self.set("usb", WARN, self.tr("не видно (нет платы контроллера?)", "не видно (немає плати контролера?)", "not detected (controller board missing?)"))
+            self.osp.on_post(v)   # 0x02A7 вмикає режим «ОС працює»
 
         if re.search(r"KS (disable|dPsable)", s) and self.stages["os"][0] == OK:
             out.append((OK, self.tr("ядро Linux работает с i8042", "ядро Linux працює з i8042", "Linux kernel talks to i8042")))
@@ -2129,6 +2204,8 @@ class Analyzer:
     def verdict(self):
         lv = [v[0] for v in self.stages.values()]
         if any(v[2] for v in self.timing().values()):
+            lv.append(WARN)
+        if self.osp.reboots > 0:
             lv.append(WARN)
         if ERR in lv:
             return ERR
@@ -2331,7 +2408,15 @@ class LcdAnalyzer:
         self.levels=None
         # для кожного сигналу: чи досяг він очікуваного рівня хоч раз за запуск
         self.sig_reached={n:False for n,_ in LCD_EXPECT.items()}
+        self.osp=OsPhase()          # фаза «ОС працює» (коди після 0x02A7)
+        self._pltrst_prev=None      # попередній рівень PLTRST# (для детекції падіння)
     def tr(self,ru,uk,en=None): return L(self.lang,ru,uk,en)
+    def _os_newboot(self,out):
+        r=self.osp.new_boot(sleeping=False)   # сон на LCD по кадрах не відрізнити
+        if not r: return
+        kind,tx=r; txt=self.tr(*tx)
+        if kind=="reboot": out.append((WARN,txt)); self.events.append((WARN,txt))
+        else: out.append((INFO,txt))
     def set(self,key,level,text="",t=None,force=False):
         cur=self.stages[key]; rank={None:0,OK:1,WARN:2,ERR:3}
         if cur[0]==level and cur[2] is not None:
@@ -2353,12 +2438,18 @@ class LcdAnalyzer:
         self.t=fr["ms"]/1000.0
         out=[]
         self.set("ec",OK,"",t=self.t) if self.stages["ec"][0] is None else None
+        if fr.get("event_id")==1:
+            self._os_newboot(out)   # кадр BOOT = рестарт EC; якщо після ОС — перезапуск
         if fr["state"] is not None:
             self.state=fr["state"]; self.step=fr["step"]
             g=sig_levels(fr["gpio"]); self.levels=g
             for n,(exp,_sus) in LCD_EXPECT.items():
                 if g.get(n)==exp: self.sig_reached[n]=True
+            pr=g.get("PLTRST#")                       # падіння PLTRST# (1→0) після ОС = скидання = перезапуск
+            if self._pltrst_prev==1 and pr==0: self._os_newboot(out)
+            self._pltrst_prev=pr
             if fr["state"]==0x50:
+                self._os_newboot(out)   # секвенсор пішов заново; якщо після ОС — перезапуск
                 if self.t_seq is None: self.t_seq=self.t   # старт секвенсора = база часу
                 self.set("seq",OK,self.tr("идёт","йде","running"))
             if g["S5_ON"]: self.set("s5",OK)
@@ -2374,19 +2465,28 @@ class LcdAnalyzer:
                     self.set("apu",OK,self.tr("APU стартовал (PLTRST#)","APU стартував (PLTRST#)","APU started (PLTRST#)"),t=self.t)
         lo,hi=fr["post80"],fr["post81"]
         if (lo or hi) and fr["event_id"]!=8:   # 8=DROP: lo/hi = лічильники втрат, не POST
-            v,lvl,txt=self.decode_post(lo,hi)
-            self.last_post=(v,txt); self.posts_seen+=1
-            if self.t_s0 is not None and self.stages["apu"][0] is None:
-                self.set("apu",OK,self.tr("первый POST","перший POST","first POST"),t=self.t)
-            if lvl==ERR: self.events.append((ERR,f"0x{v:04X} {txt}"))
-            if hi in (0xE0,0xA5,0xA9,0xAA,0xAC,0xAD,0xAF) or (lo in AGESA_TP and hi in(0x00,0x0C,0x14,0x1B,0x5D,0x0D,0x65)):
-                self.set("mem",OK)
-            if v in (0x0280,0x0283): self.set("bios",OK)
-            if v in (0x0217,0x021D): self.set("logo",OK)
-            if v==0x02FB: self.set("bootldr",OK,self.tr("загрузчик","завантажувач","bootloader"))
-            if v==0x02A7: self.set("os",OK,"ACPI enable")
-            if v==0x02F9: self.set("bootldr",WARN,self.tr("SSD не виден","SSD не видно","SSD not detected"))
-            out.append((lvl,f"0x{v:04X} {txt}"))
+            if is_boot_post(lo,hi):
+                self._os_newboot(out)   # ознака нового запуску: якщо після ОС — перезапуск
+            if self.osp.up:
+                # ОС працює: порт 80 пишуть ОС/EC/SMM — підписуємо нейтрально, без хибних ERR
+                v=(hi<<8)|lo; txt=self.tr(*OS_POST_TX)
+                self.last_post=(v,txt); self.posts_seen+=1
+                out.append((INFO,f"0x{v:04X} {txt}"))
+            else:
+                v,lvl,txt=self.decode_post(lo,hi)
+                self.last_post=(v,txt); self.posts_seen+=1
+                if self.t_s0 is not None and self.stages["apu"][0] is None:
+                    self.set("apu",OK,self.tr("первый POST","перший POST","first POST"),t=self.t)
+                if lvl==ERR: self.events.append((ERR,f"0x{v:04X} {txt}"))
+                if hi in (0xE0,0xA5,0xA9,0xAA,0xAC,0xAD,0xAF) or (lo in AGESA_TP and hi in(0x00,0x0C,0x14,0x1B,0x5D,0x0D,0x65)):
+                    self.set("mem",OK)
+                if v in (0x0280,0x0283): self.set("bios",OK)
+                if v in (0x0217,0x021D): self.set("logo",OK)
+                if v==0x02FB: self.set("bootldr",OK,self.tr("загрузчик","завантажувач","bootloader"))
+                if v==0x02A7: self.set("os",OK,"ACPI enable")
+                if v==0x02F9: self.set("bootldr",WARN,self.tr("SSD не виден","SSD не видно","SSD not detected"))
+                out.append((lvl,f"0x{v:04X} {txt}"))
+            self.osp.on_post(v)   # 0x02A7 вмикає режим «ОС працює»
         lvl=ERR if any(e[0]==ERR for e in out) else (OK if out else PLAIN)
         label=f"{fr['event']} st={fr['state']:02X} sp={fr['step']:02X}" if fr["state"] is not None else f"{fr['event']} POST={hi:02X}{lo:02X}"
         return lvl," · ".join(x[1] for x in out if x[1]), label
@@ -2436,6 +2536,7 @@ class LcdAnalyzer:
         lv=[v[0] for v in self.stages.values()]
         if any(v[2] for v in self.timing().values()): lv.append(WARN)
         if self.signal_devs(): lv.append(ERR)
+        if self.osp.reboots>0: lv.append(WARN)
         if ERR in lv: return ERR
         if self.stages["os"][0]==OK: return WARN if WARN in lv else OK
         return WARN if WARN in lv else INFO
